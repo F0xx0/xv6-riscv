@@ -16,6 +16,16 @@
 #include "file.h"
 #include "fcntl.h"
 
+// PA5: Serialize rename operations.
+static struct sleeplock rename_lock;
+
+// Initialize the global rename lock.
+void
+renameinit(void)
+{
+  initsleeplock(&rename_lock, "rename");
+}
+
 // Fetch the nth word-sized system call argument as a file descriptor
 // and return both the descriptor and the corresponding struct file.
 static int
@@ -530,9 +540,60 @@ sys_pipe(void)
   return 0;
 }
 
+// PA5: Determine whether ancestor is an ancestor of dir.
+// The caller must hold rename_lock and have an active
+// filesystem log operation, but must hold no inode locks.
+// Returns:
+//  1: ancestor contains dir (or is dir itself)
+//  0: ancestor does not contain dir
+// -1: invalid or unlinked directory
+static int
+rename_ancestor(struct inode *ancestor, struct inode *dir)
+{
+  struct inode *cur;
+  struct inode *parent;
+
+  cur = idup(dir);
+
+  for (;;) {
+    ilock(cur);
+
+    // Only walk through valid, linked directories.
+    if (cur->type != T_DIR || cur->nlink == 0) {
+      iunlockput(cur);
+      return -1;
+    }
+
+    // We found the requested ancestor.
+    if (cur == ancestor) {
+      iunlockput(cur);
+      return 1;
+    }
+
+    // Reached the root without finding the ancestor.
+    if (cur->inum == ROOTINO) {
+      iunlockput(cur);
+      return 0;
+    }
+
+    // Follow the ".." directory entry upward.
+    parent = dirlookup(cur, "..", 0);
+
+    // Release the current directory before continuing.
+    iunlockput(cur);
+
+    if (parent == 0)
+      return -1;
+
+    cur = parent;
+  }
+}
+
+
 // PA5: Atomic rename system call.
 // Task 2: Atomic rename.
-// Stage 1: Rename files within the same directory.
+// PA5 Task 2: Atomic rename.
+// Stage 2: Same-directory and cross-directory file rename.
 uint64
 sys_rename(void)
 {
@@ -543,141 +604,219 @@ sys_rename(void)
   struct inode *ndp = 0;
   struct inode *ip = 0;
   struct inode *tp = 0;
-  struct dirent de;
 
+  // References used to revalidate the directory entries.
+  struct inode *ip2 = 0;
+  struct inode *tp2 = 0;
+
+  // Parents in their required lock order.
+  struct inode *first = 0;
+  struct inode *second = 0;
+
+  struct dirent de;
   uint ooff, noff;
+
   int target_locked = 0;
+  int ancestor;
   int r = -1;
 
-  //Retrieve both pathnames from user space.
-  if(argstr(0, oldpath, MAXPATH) < 0 ||
-     argstr(1, newpath, MAXPATH) < 0)
+  // 1. Retrieve both paths from user space.
+  if (argstr(0, oldpath, MAXPATH) < 0 ||
+      argstr(1, newpath, MAXPATH) < 0)
     return -1;
 
-  //Begin a single filesystem log operation.
+  // 2. Serialize renames and begin one log operation.
+  acquiresleep(&rename_lock);
   begin_op();
 
-  //Find the parent directories.
+  // 3. Locate both parent directories.
   dp = nameiparent(oldpath, oname);
   ndp = nameiparent(newpath, nname);
 
-  if(dp == 0 || ndp == 0)
+  if (dp == 0 || ndp == 0)
     goto done;
 
-  // Stage 1 only supports the same parent directory.
-  if(dp != ndp)
+  if (dp->dev != ndp->dev)
     goto done;
 
   // Reject special directory entries.
-  if(namecmp(oname, ".") == 0 ||
-     namecmp(oname, "..") == 0 ||
-     namecmp(nname, ".") == 0 ||
-     namecmp(nname, "..") == 0)
+  if (namecmp(oname, ".") == 0 ||
+      namecmp(oname, "..") == 0 ||
+      namecmp(nname, ".") == 0 ||
+      namecmp(nname, "..") == 0)
     goto done;
 
-  //Lock the parent directory.
+  // 4. Preliminary source lookup.
   ilock(dp);
 
-  // Reject an unlinked parent directory.
-  if(dp->nlink == 0)
+  if (dp->nlink == 0) {
+    iunlock(dp);
+    goto done;
+  }
+
+  ip = dirlookup(dp, oname, 0);
+  iunlock(dp);
+
+  if (ip == 0)
+    goto done;
+
+  // 5. Preliminary target lookup.
+  ilock(ndp);
+
+  if (ndp->nlink == 0) {
+    iunlock(ndp);
+    goto done;
+  }
+
+  tp = dirlookup(ndp, nname, 0);
+  iunlock(ndp);
+
+  // 6. Validate types without holding parent locks.
+  // Directory moves will be implemented in Stage 3.
+  if (ip != tp) {
+    ilock(ip);
+
+    if (ip->type == T_DIR) {
+      iunlock(ip);
+      goto done;
+    }
+
+    iunlock(ip);
+
+    if (tp != 0) {
+      ilock(tp);
+
+      if (tp->type == T_DIR) {
+        iunlock(tp);
+        goto done;
+      }
+
+      iunlock(tp);
+    }
+  }
+
+  // 7. Determine parent lock ordering.
+  first = dp;
+
+  if (dp != ndp) {
+    ancestor = rename_ancestor(ndp, dp);
+
+    if (ancestor < 0)
+      goto done;
+
+    if (ancestor == 1) {
+      // Destination parent is above source parent.
+      first = ndp;
+      second = dp;
+    } else {
+      first = dp;
+      second = ndp;
+    }
+  }
+
+  // 8. Acquire parent locks.
+  ilock(first);
+
+  if (second != 0)
+    ilock(second);
+
+  // Ensure neither parent has been unlinked.
+  if (dp->nlink == 0 || ndp->nlink == 0)
     goto unlock;
 
-  //Locate the source and target entries.
-  ip = dirlookup(dp, oname, &ooff);
+  // 9. Revalidate both directory entries.
+  ip2 = dirlookup(dp, oname, &ooff);
+  tp2 = dirlookup(ndp, nname, &noff);
 
-  if(ip == 0)
+  if (ip2 != ip || tp2 != tp)
     goto unlock;
 
-  tp = dirlookup(dp, nname, &noff);
-
-  // Same inode: successful operation with no changes.
-  if(tp == ip){
+  // Same inode: successful no-op.
+  if (ip == tp) {
     r = 0;
     goto unlock;
   }
 
-  //Validate the source inode.
-  ilock(ip);
-
-  if(ip->type == T_DIR){
-    iunlock(ip);
-    goto unlock;
-  }
-
-  iunlock(ip);
-
-  //Validate the target inode, if one exists.
-  if(tp != 0){
+  // Lock the target inode if it exists.
+  if (tp != 0) {
     ilock(tp);
     target_locked = 1;
-
-    if(tp->type == T_DIR)
-      goto unlock;
   }
 
-  // All validation has been completed.
-  // No directory entries have been modified yet.
-
-  // Prepare the new directory entry.
+  // All validation is complete.
   memset(&de, 0, sizeof(de));
   de.inum = ip->inum;
   strncpy(de.name, nname, DIRSIZ);
 
-  //Rename or replace the destination.
-  if(tp == 0){
+  // 10. Create or replace the destination.
+  if (tp == 0 && dp == ndp) {
 
-    // Destination does not exist.
-    // Rename the original directory entry in place.
-    if(writei(dp, 0, (uint64)&de,
-              ooff, sizeof(de)) != sizeof(de))
+    // Same directory: rename the existing entry.
+    if (writei(dp, 0, (uint64)&de,
+               ooff, sizeof(de)) != sizeof(de))
       panic("rename: source write");
 
   } else {
 
-    // Destination exists.
-    // Replace its inode number with the source inode.
-    if(writei(dp, 0, (uint64)&de,
-              noff, sizeof(de)) != sizeof(de))
-      panic("rename: target write");
+    if (tp == 0) {
+      // Cross-directory rename: add destination first.
+      if (dirlink(ndp, nname, ip->inum) < 0)
+        goto unlock;
 
-    // The replaced inode loses one link.
-    tp->nlink--;
-    iupdate(tp);
+    } else {
+      // Replace the existing destination entry.
+      if (writei(ndp, 0, (uint64)&de,
+                 noff, sizeof(de)) != sizeof(de))
+        panic("rename: target write");
+
+      tp->nlink--;
+      iupdate(tp);
+    }
 
     // Remove the original directory entry.
     memset(&de, 0, sizeof(de));
 
-    if(writei(dp, 0, (uint64)&de,
-              ooff, sizeof(de)) != sizeof(de))
+    if (writei(dp, 0, (uint64)&de,
+               ooff, sizeof(de)) != sizeof(de))
       panic("rename: source clear");
   }
 
-  //The source inode's link count remains unchanged.
+  // Source inode link count remains unchanged.
   r = 0;
 
 unlock:
-  //Release acquired inode locks.
-  if(target_locked)
+  // 11. Release locks in reverse order.
+  if (target_locked)
     iunlock(tp);
 
-  iunlock(dp);
+  if (second != 0)
+    iunlock(second);
+
+  iunlock(first);
 
 done:
-  //Release all acquired inode references.
-  if(tp != 0)
+  // 12. Release all references after unlocking.
+  if (tp2 != 0)
+    iput(tp2);
+
+  if (ip2 != 0)
+    iput(ip2);
+
+  if (tp != 0)
     iput(tp);
 
-  if(ip != 0)
+  if (ip != 0)
     iput(ip);
 
-  if(ndp != 0)
+  if (ndp != 0)
     iput(ndp);
 
-  if(dp != 0)
+  if (dp != 0)
     iput(dp);
 
-  //Finish the filesystem log operation.
+  // 13. Finish the log operation and release rename lock.
   end_op();
+  releasesleep(&rename_lock);
 
   return r;
 }

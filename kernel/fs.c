@@ -423,6 +423,7 @@ bmap(struct inode *ip, uint bn)
   uint addr, *a;
   struct buf *bp;
 
+  // Direct blocks: original xv6 implementation.
   if (bn < NDIRECT) {
     if ((addr = ip->addrs[bn]) == 0) {
       addr = balloc(ip->dev);
@@ -432,31 +433,56 @@ bmap(struct inode *ip, uint bn)
     }
     return addr;
   }
+
   bn -= NDIRECT;
 
+  // Indirect blocks.
   if (bn < NINDIRECT) {
+
+    // PA5: Track newly allocated indirect blocks.
+    int newindirect = 0;
+    uint indirect;
+
     // Load indirect block, allocating if necessary.
     if ((addr = ip->addrs[NDIRECT]) == 0) {
       addr = balloc(ip->dev);
+
       if (addr == 0)
         return 0;
+
       ip->addrs[NDIRECT] = addr;
+      newindirect = 1;
     }
-    bp = bread(ip->dev, addr);
+
+    indirect = addr;
+
+    bp = bread(ip->dev, indirect);
     a = (uint *)bp->data;
+
     if ((addr = a[bn]) == 0) {
       addr = balloc(ip->dev);
+
       if (addr) {
         a[bn] = addr;
         log_write(bp);
       }
     }
+
     brelse(bp);
+
+    // PA5: Roll back the newly allocated indirect block
+    // if allocation of the actual data block failed.
+    if (addr == 0 && newindirect) {
+      ip->addrs[NDIRECT] = 0;
+      bfree(ip->dev, indirect);
+    }
+
     return addr;
   }
 
   panic("bmap: out of range");
 }
+
 
 // Truncate inode (discard contents).
 // Caller must hold ip->lock.
