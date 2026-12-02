@@ -150,6 +150,18 @@ UPROGS=\
 	$U/_forphan\
 	$U/_dorphan\
 	$U/_sync\
+	$U/_uptime\
+	$U/_time1\
+	$U/_sleep\
+	$U/_matmul\
+	$U/_time\
+	$U/_ps\
+        $U/_prioritytest\
+        $U/_agetest\
+        $U/_schedtest\
+        $U/_pexec\
+        $U/_agingtest\
+        $U/_agingbench\
 
 fs.img: mkfs/mkfs README $(UPROGS)
 	mkfs/mkfs fs.img README $(UPROGS)

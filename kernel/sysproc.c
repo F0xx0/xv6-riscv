@@ -6,6 +6,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "vm.h"
+#include "pstat.h"
 
 uint64
 sys_exit(void)
@@ -34,6 +35,18 @@ sys_wait(void)
   uint64 p;
   argaddr(0, &p);
   return kwait(p);
+}
+
+uint64
+sys_wait2(void)
+{
+  uint64 status;
+  uint64 usage;
+
+  argaddr(0, &status);
+  argaddr(1, &usage);
+
+  return kwait2(status, usage);
 }
 
 uint64
@@ -109,4 +122,38 @@ sys_uptime(void)
   xticks = ticks;
   release(&tickslock);
   return xticks;
+}
+
+//construct pstat records, and copy them to the array.
+uint64
+sys_getprocs(void)
+{
+  uint64 addr;
+
+  argaddr(0, &addr); //Adress supplied by user
+  return getprocs(addr); //Calls process table
+}
+
+//Gets the priority of a process (PID)
+uint64
+sys_getpriority(void)
+{
+  int pid;
+
+  argint(0, &pid);
+
+  return getpriority(pid);
+}
+
+//Sets the priority of a process (PID)
+uint64
+sys_setpriority(void)
+{
+  int pid;
+  int priority;
+
+  argint(0, &pid);
+  argint(1, &priority);
+
+  return setpriority(pid, priority);
 }

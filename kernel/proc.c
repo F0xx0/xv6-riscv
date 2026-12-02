@@ -6,6 +6,8 @@
 #include "proc.h"
 #include "defs.h"
 
+extern uint ticks;
+
 struct cpu cpus[NCPU];
 
 struct proc proc[NPROC];
@@ -123,6 +125,9 @@ allocproc(void)
 
 found:
   p->pid = allocpid();
+  p->cputime = 0;
+  p->priority = 0;   //(PA2)
+  p->readytime = 0;  //(PA2)
   p->state = USED;
 
   // Allocate a trapframe page.
@@ -225,6 +230,7 @@ userinit(void)
 
   p->cwd = namei("/");
 
+  p->readytime = __atomic_load_n(&ticks, __ATOMIC_RELAXED);
   p->state = RUNNABLE;
 
   release(&p->lock);
@@ -278,6 +284,9 @@ kfork(void)
   // copy saved user registers.
   *(np->trapframe) = *(p->trapframe);
 
+ //(PA2) Child inherits parent's priority
+  np->priority = p->priority;
+
   // Cause fork to return 0 in the child.
   np->trapframe->a0 = 0;
 
@@ -298,6 +307,7 @@ kfork(void)
   release(&wait_lock);
 
   acquire(&np->lock);
+  np->readytime = __atomic_load_n(&ticks, __ATOMIC_RELAXED);
   np->state = RUNNABLE;
   release(&np->lock);
 
@@ -418,6 +428,79 @@ kwait(uint64 addr)
   }
 }
 
+//wait2
+//Wait for a child process to exit and return its resource usage.
+int
+kwait2(uint64 addr, uint64 rusage_addr)
+{
+  struct proc *pp;
+  int havekids, pid;
+  struct proc *p = myproc();
+  struct rusage usage;
+
+  acquire(&wait_lock);
+
+  for(;;){
+    // Scan through table looking for exited children.
+    havekids = 0;
+    for(pp = proc; pp < &proc[NPROC]; pp++){
+      if(pp->parent == p){
+        // Make sure the child isn't still in exit() or swtch().
+        acquire(&pp->lock);
+
+        havekids = 1;
+        if(pp->state == ZOMBIE){
+          // Found one.
+          pid = pp->pid;
+
+          // Copy the child's exit status to user space.
+          if(addr != 0 &&
+             copyout(p->pagetable, p->sz, addr,
+                     (char *)&pp->xstate,
+                     sizeof(pp->xstate)) < 0){
+            release(&pp->lock);
+            release(&wait_lock);
+            return -1;
+          }
+
+          // Save the child's CPU usage before freeing the process.
+          usage.cputime = pp->cputime;
+
+          // Copy resource usage to user space.
+          if(rusage_addr != 0 &&
+             copyout(p->pagetable, p->sz, rusage_addr,
+                     (char *)&usage,
+                     sizeof(usage)) < 0){
+            release(&pp->lock);
+            release(&wait_lock);
+            return -1;
+          }
+
+          pp->parent = 0;
+          freeproc(pp);
+          release(&pp->lock);
+          release(&wait_lock);
+          return pid;
+        }
+
+        release(&pp->lock);
+      }
+    }
+
+    // No point waiting if we don't have any children.
+    if(!havekids || killed(p)){
+      release(&wait_lock);
+      return -1;
+    }
+
+    // Wait for a child to exit.
+    sleep_prepare(p);
+    release(&wait_lock);
+    sleep();
+    acquire(&wait_lock);
+  }
+}
+
 // Per-CPU process scheduler.
 // Each CPU calls scheduler() after setting itself up.
 // Scheduler never returns.  It loops, doing:
@@ -428,45 +511,129 @@ kwait(uint64 addr)
 void
 scheduler(void)
 {
-  struct proc *p;
-  struct cpu *c = mycpu();
+    struct proc *p;
+    struct cpu *c = mycpu();
 
-  c->proc = 0;
-  for (;;) {
-    // The most recent process to run may have had interrupts
-    // turned off; enable them to avoid a deadlock if all
-    // processes are waiting. Then turn them back off
-    // to avoid a possible race between an interrupt
-    // and wfi.
-    intr_on();
-    intr_off();
+    c->proc = 0;
 
-    int found = 0;
+    for (;;) {
+
+        // Enable interrupts, then disable them
+        // before checking process states.
+        intr_on();
+        intr_off();
+
+        int found = 0;
+
+#if SCHED_POLICY == SCHED_RR // ROUND-ROBIN SCHEDULER
+
+        for (p = proc; p < &proc[NPROC]; p++) {
+
+            acquire(&p->lock);
+
+            if (p->state == RUNNABLE) {
+
+                p->state = RUNNING;
+                c->proc = p;
+
+                swtch(&c->context, &p->context);
+
+                // Preserve existing interrupt behavior.
+                mycpu()->intena = 0;
+
+                c->proc = 0;
+                found = 1;
+            }
+
+            release(&p->lock);
+        }
+
+#elif SCHED_POLICY == SCHED_PRIORITY //PRIORITY SCHEDULER WITH AGING
+
+    struct proc *highest = 0;
+    int highest_priority = -1;
+    uint longest_wait = 0;
+
+    // Find the runnable process with the highest
+    // effective priority after applying aging.
+
     for (p = proc; p < &proc[NPROC]; p++) {
-      acquire(&p->lock);
-      if (p->state == RUNNABLE) {
-        // Switch to chosen process.  It is the process's job
-        // to release its lock and then reacquire it
-        // before jumping back to us.
-        p->state = RUNNING;
-        c->proc = p;
-        swtch(&c->context, &p->context);
 
-        // Don't re-enable interrupts on release.
-        mycpu()->intena = 0;
+        acquire(&p->lock);
 
-        // Process is done running for now.
-        // It should have changed its p->state before coming back.
-        c->proc = 0;
-        found = 1;
-      }
-      release(&p->lock);
+        if (p->state == RUNNABLE) {
+
+            uint now = __atomic_load_n(&ticks, __ATOMIC_RELAXED);
+
+            // Time spent waiting since becoming runnable.
+            uint wait_time = now - p->readytime;
+
+            // Calculate effective priority.
+            int effective_priority =
+                p->priority + (wait_time / AGING_INTERVAL);
+
+            // Do not exceed the maximum priority.
+            if (effective_priority > MAX_PRIORITY)
+                effective_priority = MAX_PRIORITY;
+
+            // Select the highest effective priority.
+            // If priorities are equal, select the process
+            // that has waited longer.
+
+            if (effective_priority > highest_priority ||
+                (effective_priority == highest_priority &&
+                 wait_time > longest_wait)) {
+
+                highest_priority = effective_priority;
+                longest_wait = wait_time;
+                highest = p;
+            }
+        }
+
+        release(&p->lock);
     }
-    if (found == 0) {
-      // nothing to run; stop running on this core until an interrupt.
-      asm volatile("wfi");
+
+    // Run the selected process.
+
+    if (highest != 0) {
+
+        acquire(&highest->lock);
+
+        if (highest->state == RUNNABLE) {
+
+            highest->state = RUNNING;
+            c->proc = highest;
+
+            // Reset waiting time when the process runs.
+            highest->waiting_ticks = 0;
+            highest->last_ready_tick =
+                __atomic_load_n(&ticks, __ATOMIC_RELAXED);
+
+            swtch(&c->context, &highest->context);
+
+            // Preserve existing interrupt behavior.
+            mycpu()->intena = 0;
+
+            c->proc = 0;
+            found = 1;
+        }
+
+        release(&highest->lock);
     }
-  }
+
+#else
+
+#error "Invalid scheduling policy"
+
+#endif
+
+        // If no process is available,
+        // wait for an interrupt.
+
+        if (found == 0) {
+            asm volatile("wfi");
+        }
+    }
 }
 
 // Switch to scheduler.  Must hold only p->lock
@@ -502,6 +669,7 @@ yield(void)
 {
   struct proc *p = myproc();
   acquire(&p->lock);
+  p->readytime = __atomic_load_n(&ticks, __ATOMIC_RELAXED);
   p->state = RUNNABLE;
   sched();
   release(&p->lock);
@@ -588,6 +756,7 @@ wakeup(void *chan)
       // If this waiting process has gotten so far as to actually
       // go to sleep, also set it back to RUNNING.
       if (p->state == SLEEPING) {
+        p->readytime = __atomic_load_n(&ticks, __ATOMIC_RELAXED);
         p->state = RUNNABLE;
       }
     }
@@ -609,6 +778,7 @@ kkill(int pid)
       p->killed = 1;
       if (p->state == SLEEPING) {
         // Wake process from sleep().
+        p->readytime = __atomic_load_n(&ticks, __ATOMIC_RELAXED);
         p->state = RUNNABLE;
       }
       release(&p->lock);
@@ -698,4 +868,100 @@ procdump(void)
     printk("%d %s %s", p->pid, state, p->name);
     printk("\n");
   }
+}
+
+//walks through every possible process slot and aquired all used, ignore unused
+//for each process we construct the pstat, and obtain the parents PID.
+//For each copy the kernel data into the calling process's user virtual address space
+//Calculate and select succesive elements 
+int
+getprocs(uint64 addr)
+{
+  struct proc *p;
+  struct proc *currproc = myproc();
+  struct pstat ps;
+  int count = 0;
+
+  for(p = proc; p < &proc[NPROC]; p++){
+    acquire(&p->lock);
+
+    if(p->state != UNUSED){
+      ps.pid = p->pid;
+      ps.state = p->state;
+      ps.size = p->sz;
+      ps.priority = p->priority; //(PA2)
+      ps.readytime = p->readytime;
+
+      if(p->parent != 0)
+        ps.ppid = p->parent->pid;
+      else
+        ps.ppid = 0;
+
+      safestrcpy(ps.name, p->name, sizeof(ps.name));
+
+      if(copyout(currproc->pagetable,
+                 currproc->sz,
+                 addr + count * sizeof(struct pstat),
+                 (char *)&ps,
+                 sizeof(struct pstat)) < 0){
+        release(&p->lock);
+        return -1;
+      }
+      count++;
+    }
+    release(&p->lock);
+  }
+  return count;
+}
+
+// Return the priority of the process with the given PID.
+//For each process it lockss the process structure and asks if it is used
+//if it is the requested process, then we save its priority, release the lock and return the priority
+int
+getpriority(int pid)
+{
+  struct proc *p;
+  int priority;
+
+  for(p = proc; p < &proc[NPROC]; p++){
+    acquire(&p->lock);
+
+    if(p->pid == pid && p->state != UNUSED){
+      priority = p->priority;
+      release(&p->lock);
+      return priority;
+    }
+
+    release(&p->lock);
+  }
+
+  return -1;
+}
+
+// Set the priority of the process with the given PID.
+// Priority must be between 0 and 49.
+int
+setpriority(int pid, int priority)
+{
+  struct proc *p;
+
+  // Reject invalid priorities.
+  if(priority < 0 || priority > 49)
+    return -1;
+
+  // Search the process table for the requested PID.
+  for(p = proc; p < &proc[NPROC]; p++){
+    acquire(&p->lock);
+
+    if(p->pid == pid && p->state != UNUSED){
+      p->priority = priority;
+      release(&p->lock);
+      return 0;
+    }
+
+    release(&p->lock);
+  }
+
+  // PID was not found.
+  return -1;
 }

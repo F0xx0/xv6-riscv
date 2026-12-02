@@ -1,3 +1,5 @@
+#include "pstat.h"
+
 // Saved registers for kernel context switches.
 struct context {
   uint64 ra;
@@ -76,8 +78,6 @@ struct trapframe {
   /* 280 */ uint64 t6;
 };
 
-enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE };
-
 // Per-process state
 struct proc {
   struct spinlock lock;
@@ -88,6 +88,11 @@ struct proc {
   int killed;           // If non-zero, have been killed
   int xstate;           // Exit status to be returned to parent's wait
   int pid;              // Process ID
+  uint cputime;         // Time used in the CPU (PA1)
+  int priority;         // Process priority (0-49) (PA2)
+  uint readytime;       // Tick when process entered RUNNABLE (PA2)
+  uint waiting_ticks;   // Stores the accumulated num timer ticks the process has waited in runnable state (PA2)
+  uint last_ready_tick; // Records when the process most recently entered the runnable state (PA2)
 
   // wait_lock must be held when using this:
   struct proc *parent; // Parent process
@@ -102,3 +107,7 @@ struct proc {
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
 };
+
+// PA2 priority functions
+int getpriority(int pid); //Gets the priority from a specific process (PID) (PA2)
+int setpriority(int pid, int priority); //Priority for a specific process (PA2)
