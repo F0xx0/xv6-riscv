@@ -531,9 +531,154 @@ sys_pipe(void)
 }
 
 // PA5: Atomic rename system call.
-// Temporary implementation for O_APPEND testing.
+// Task 2: Atomic rename.
+// Stage 1: Rename files within the same directory.
 uint64
 sys_rename(void)
 {
-  return -1;
+  char oldpath[MAXPATH], newpath[MAXPATH];
+  char oname[DIRSIZ], nname[DIRSIZ];
+
+  struct inode *dp = 0;
+  struct inode *ndp = 0;
+  struct inode *ip = 0;
+  struct inode *tp = 0;
+  struct dirent de;
+
+  uint ooff, noff;
+  int target_locked = 0;
+  int r = -1;
+
+  //Retrieve both pathnames from user space.
+  if(argstr(0, oldpath, MAXPATH) < 0 ||
+     argstr(1, newpath, MAXPATH) < 0)
+    return -1;
+
+  //Begin a single filesystem log operation.
+  begin_op();
+
+  //Find the parent directories.
+  dp = nameiparent(oldpath, oname);
+  ndp = nameiparent(newpath, nname);
+
+  if(dp == 0 || ndp == 0)
+    goto done;
+
+  // Stage 1 only supports the same parent directory.
+  if(dp != ndp)
+    goto done;
+
+  // Reject special directory entries.
+  if(namecmp(oname, ".") == 0 ||
+     namecmp(oname, "..") == 0 ||
+     namecmp(nname, ".") == 0 ||
+     namecmp(nname, "..") == 0)
+    goto done;
+
+  //Lock the parent directory.
+  ilock(dp);
+
+  // Reject an unlinked parent directory.
+  if(dp->nlink == 0)
+    goto unlock;
+
+  //Locate the source and target entries.
+  ip = dirlookup(dp, oname, &ooff);
+
+  if(ip == 0)
+    goto unlock;
+
+  tp = dirlookup(dp, nname, &noff);
+
+  // Same inode: successful operation with no changes.
+  if(tp == ip){
+    r = 0;
+    goto unlock;
+  }
+
+  //Validate the source inode.
+  ilock(ip);
+
+  if(ip->type == T_DIR){
+    iunlock(ip);
+    goto unlock;
+  }
+
+  iunlock(ip);
+
+  //Validate the target inode, if one exists.
+  if(tp != 0){
+    ilock(tp);
+    target_locked = 1;
+
+    if(tp->type == T_DIR)
+      goto unlock;
+  }
+
+  // All validation has been completed.
+  // No directory entries have been modified yet.
+
+  // Prepare the new directory entry.
+  memset(&de, 0, sizeof(de));
+  de.inum = ip->inum;
+  strncpy(de.name, nname, DIRSIZ);
+
+  //Rename or replace the destination.
+  if(tp == 0){
+
+    // Destination does not exist.
+    // Rename the original directory entry in place.
+    if(writei(dp, 0, (uint64)&de,
+              ooff, sizeof(de)) != sizeof(de))
+      panic("rename: source write");
+
+  } else {
+
+    // Destination exists.
+    // Replace its inode number with the source inode.
+    if(writei(dp, 0, (uint64)&de,
+              noff, sizeof(de)) != sizeof(de))
+      panic("rename: target write");
+
+    // The replaced inode loses one link.
+    tp->nlink--;
+    iupdate(tp);
+
+    // Remove the original directory entry.
+    memset(&de, 0, sizeof(de));
+
+    if(writei(dp, 0, (uint64)&de,
+              ooff, sizeof(de)) != sizeof(de))
+      panic("rename: source clear");
+  }
+
+  //The source inode's link count remains unchanged.
+  r = 0;
+
+unlock:
+  //Release acquired inode locks.
+  if(target_locked)
+    iunlock(tp);
+
+  iunlock(dp);
+
+done:
+  //Release all acquired inode references.
+  if(tp != 0)
+    iput(tp);
+
+  if(ip != 0)
+    iput(ip);
+
+  if(ndp != 0)
+    iput(ndp);
+
+  if(dp != 0)
+    iput(dp);
+
+  //Finish the filesystem log operation.
+  end_op();
+
+  return r;
 }
+
