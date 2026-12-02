@@ -676,18 +676,17 @@ sys_rename(void)
   iunlock(ndp);
 
   // 6. Validate types without holding parent locks.
-  // Directory moves will be implemented in Stage 3.
   if (ip != tp) {
 
     ilock(ip);
     isdir = (ip->type == T_DIR);
     iunlock(ip);
 
-    // Directory replacement will be implemented later.
     if (tp != 0) {
       ilock(tp);
 
-      if (tp->type == T_DIR || isdir) {
+      // Reject incompatible file and directory types.
+      if ((tp->type == T_DIR) != isdir) {
         iunlock(tp);
         goto done;
       }
@@ -695,12 +694,22 @@ sys_rename(void)
       iunlock(tp);
     }
 
-    // Prevent moving a directory into its own subtree.
     if (isdir) {
+
+      // Prevent moving a directory into its own subtree.
       ancestor = rename_ancestor(ip, ndp);
 
       if (ancestor != 0)
         goto done;
+
+      // Prevent replacing an ancestor of the source.
+      // This check must happen before acquiring parent locks.
+      if (tp != 0) {
+        ancestor = rename_ancestor(tp, dp);
+
+        if (ancestor != 0)
+          goto done;
+      }
     }
   }
 
@@ -754,8 +763,10 @@ sys_rename(void)
     if (dp != ndp) {
 
       // Validate the parent link counts before modifying them.
-      // xv6 stores nlink as a signed short.
-      if (dp->nlink < 2 || ndp->nlink == 0x7fff)
+      // The old parent must have a subdirectory to lose.
+      // The new parent only gains a link if no target exists.
+      if (dp->nlink < 2 ||
+          (tp == 0 && ndp->nlink == 0x7fff))
         goto unlock;
 
       // The second directory entry is "..".
@@ -772,9 +783,25 @@ sys_rename(void)
   }
 
   // Lock the target inode if it exists.
+  // Lock and validate the target inode, if it exists.
   if (tp != 0) {
     ilock(tp);
     target_locked = 1;
+
+    // Validate the target's link count and type.
+    if (tp->nlink < 1 ||
+        (tp->type == T_DIR) != isdir)
+      goto unlock;
+
+    // A directory can only replace an empty directory.
+    if (isdir) {
+      if (!isdirempty(tp))
+        goto unlock;
+
+      // An empty linked directory has nlink == 1 in xv6.
+      if (tp->nlink != 1 || ndp->nlink < 2)
+        goto unlock;
+    }
   }
 
   // All validation is complete.
@@ -815,24 +842,36 @@ sys_rename(void)
       panic("rename: source clear");
   }
 
-  // PA5: Update the parent of a moved directory.
-  if (isdir && dp != ndp) {
+  // PA5: Update directory parent references and link counts.
+  if (isdir) {
 
-    // Make ".." point to the new parent directory.
-    dotdot.inum = ndp->inum;
+    if (dp != ndp) {
 
-    if (writei(ip, 0, (uint64)&dotdot,
-               sizeof(dotdot), sizeof(dotdot))
-        != sizeof(dotdot))
-      panic("rename: dotdot write");
+      // Update ".." to reference the new parent.
+      dotdot.inum = ndp->inum;
 
-    // The original parent loses a subdirectory.
-    dp->nlink--;
-    iupdate(dp);
+      if (writei(ip, 0, (uint64)&dotdot,
+                 sizeof(dotdot), sizeof(dotdot))
+          != sizeof(dotdot))
+        panic("rename: dotdot write");
 
-    // The destination parent gains a subdirectory.
-    ndp->nlink++;
-    iupdate(ndp);
+      // The original parent loses a subdirectory.
+      dp->nlink--;
+      iupdate(dp);
+
+      // The destination parent gains a link only
+      // when no existing directory was replaced.
+      if (tp == 0) {
+        ndp->nlink++;
+        iupdate(ndp);
+      }
+
+    } else if (tp != 0) {
+
+      // Same-parent replacement removes one subdirectory.
+      dp->nlink--;
+      iupdate(dp);
+    }
   }
 
   // Source inode link count remains unchanged.
