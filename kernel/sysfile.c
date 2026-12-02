@@ -594,6 +594,7 @@ rename_ancestor(struct inode *ancestor, struct inode *dir)
 // Task 2: Atomic rename.
 // PA5 Task 2: Atomic rename.
 // Stage 2: Same-directory and cross-directory file rename.
+// Stage 3: File and directory movement with cycle prevention
 uint64
 sys_rename(void)
 {
@@ -614,9 +615,12 @@ sys_rename(void)
   struct inode *second = 0;
 
   struct dirent de;
+  struct dirent dotdot;
   uint ooff, noff;
 
+  int source_locked = 0;
   int target_locked = 0;
+  int isdir = 0;
   int ancestor;
   int r = -1;
 
@@ -674,24 +678,29 @@ sys_rename(void)
   // 6. Validate types without holding parent locks.
   // Directory moves will be implemented in Stage 3.
   if (ip != tp) {
+
     ilock(ip);
-
-    if (ip->type == T_DIR) {
-      iunlock(ip);
-      goto done;
-    }
-
+    isdir = (ip->type == T_DIR);
     iunlock(ip);
 
+    // Directory replacement will be implemented later.
     if (tp != 0) {
       ilock(tp);
 
-      if (tp->type == T_DIR) {
+      if (tp->type == T_DIR || isdir) {
         iunlock(tp);
         goto done;
       }
 
       iunlock(tp);
+    }
+
+    // Prevent moving a directory into its own subtree.
+    if (isdir) {
+      ancestor = rename_ancestor(ip, ndp);
+
+      if (ancestor != 0)
+        goto done;
     }
   }
 
@@ -735,6 +744,31 @@ sys_rename(void)
   if (ip == tp) {
     r = 0;
     goto unlock;
+  }
+
+  // PA5: Lock the source directory before modifying "..".
+  if (isdir) {
+    ilock(ip);
+    source_locked = 1;
+
+    if (dp != ndp) {
+
+      // Validate the parent link counts before modifying them.
+      // xv6 stores nlink as a signed short.
+      if (dp->nlink < 2 || ndp->nlink == 0x7fff)
+        goto unlock;
+
+      // The second directory entry is "..".
+      if (readi(ip, 0, (uint64)&dotdot,
+              sizeof(dotdot), sizeof(dotdot))
+          != sizeof(dotdot))
+        goto unlock;
+
+      // Verify the existing parent reference.
+      if (namecmp(dotdot.name, "..") != 0 ||
+          dotdot.inum != dp->inum)
+        goto unlock;
+    }
   }
 
   // Lock the target inode if it exists.
@@ -781,6 +815,26 @@ sys_rename(void)
       panic("rename: source clear");
   }
 
+  // PA5: Update the parent of a moved directory.
+  if (isdir && dp != ndp) {
+
+    // Make ".." point to the new parent directory.
+    dotdot.inum = ndp->inum;
+
+    if (writei(ip, 0, (uint64)&dotdot,
+               sizeof(dotdot), sizeof(dotdot))
+        != sizeof(dotdot))
+      panic("rename: dotdot write");
+
+    // The original parent loses a subdirectory.
+    dp->nlink--;
+    iupdate(dp);
+
+    // The destination parent gains a subdirectory.
+    ndp->nlink++;
+    iupdate(ndp);
+  }
+
   // Source inode link count remains unchanged.
   r = 0;
 
@@ -788,6 +842,9 @@ unlock:
   // 11. Release locks in reverse order.
   if (target_locked)
     iunlock(tp);
+
+  if (source_locked)
+    iunlock(ip);
 
   if (second != 0)
     iunlock(second);
