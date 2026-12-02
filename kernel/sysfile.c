@@ -529,3 +529,11 @@ sys_pipe(void)
   }
   return 0;
 }
+
+// PA5: Atomic rename system call.
+// Temporary implementation for O_APPEND testing.
+uint64
+sys_rename(void)
+{
+  return -1;
+}

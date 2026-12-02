@@ -28,6 +28,7 @@ entry("wait2"); #(PA1)
 entry("getprocs"); #(PA2)
 entry("getpriority"); #(PA2)
 entry("setpriority"); #(PA2)
+entry("rename"); #(PA5)
 entry("pipe");
 entry("read");
 entry("write");

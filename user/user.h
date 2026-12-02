@@ -12,6 +12,7 @@ int wait2(int*, struct rusage*); //(PA1)
 int getprocs(struct pstat*); //(PA2)
 int getpriority(int pid); //(PA2)
 int setpriority(int pid, int priority); //(PA2)
+int rename(const char*, const char*); // PA5
 int pipe(int *);
 int write(int, const void *, int);
 int read(int, void *, int);

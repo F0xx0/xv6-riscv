@@ -88,6 +88,7 @@ extern uint64 sys_wait2(void);
 extern uint64 sys_getprocs(void);
 extern uint64 sys_getpriority(void);
 extern uint64 sys_setpriority(void);
+extern uint64 sys_rename(void); // PA5
 extern uint64 sys_pipe(void);
 extern uint64 sys_read(void);
 extern uint64 sys_kill(void);
@@ -119,6 +120,7 @@ static uint64 (*syscalls[])(void) = {
   [SYS_getprocs]    = sys_getprocs,
   [SYS_getpriority] = sys_getpriority,
   [SYS_setpriority] = sys_setpriority,
+  [SYS_rename]      = sys_rename,
   [SYS_pipe]        = sys_pipe,
   [SYS_read]        = sys_read,
   [SYS_kill]        = sys_kill,

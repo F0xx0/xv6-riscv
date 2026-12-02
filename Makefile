@@ -162,6 +162,7 @@ UPROGS=\
         $U/_pexec\
         $U/_agingtest\
         $U/_agingbench\
+        $U/_fstest\
 
 fs.img: mkfs/mkfs README $(UPROGS)
 	mkfs/mkfs fs.img README $(UPROGS)
